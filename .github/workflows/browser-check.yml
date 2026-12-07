@@ -1,0 +1,26 @@
+name: Browser PDF Workbench checks
+on:
+  push:
+    paths:
+      - 'browser/**'
+      - '.github/workflows/browser-check.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-site
+          path: browser/dist
