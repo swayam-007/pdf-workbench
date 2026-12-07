@@ -1,11 +1,22 @@
 """Bounded PDF Workbench WSGI adapter; no permanent upload storage."""
-import os, sys, json, tempfile, subprocess, threading, zipfile, re
+import os, sys, json, tempfile, subprocess, threading, zipfile, re, time
 from pathlib import Path
 from urllib.parse import unquote
 ROOT=Path(__file__).resolve().parent
 MAX=256*1024*1024
 MAX_OUTPUT=384*1024*1024
 LOCK=threading.BoundedSemaphore(1)
+QUOTA_LOCK=threading.Lock()
+QUOTA_WINDOW=3600
+QUOTA_LIMIT=12
+STARTS=[]
+def reserve_job():
+    now=time.monotonic()
+    with QUOTA_LOCK:
+        STARTS[:]=[t for t in STARTS if now-t<QUOTA_WINDOW]
+        if len(STARTS)>=QUOTA_LIMIT: return False
+        STARTS.append(now)
+        return True
 HEADERS=[('Cache-Control','no-store'),('X-Content-Type-Options','nosniff'),('Referrer-Policy','no-referrer'),('X-Frame-Options','DENY'),('Content-Security-Policy',"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'")]
 def enabled():
     return os.environ.get('PDF_PROCESSING_ENABLED','0')=='1'
@@ -33,6 +44,7 @@ def application(e,start):
         if not 0<first<=MAX or not 0<total<=2*MAX or (not action.startswith('verify') and first!=total) or (action.startswith('verify') and not 0<total-first<=MAX): raise ValueError('Limit: 256 MiB per PDF')
         mode=e.get('HTTP_X_EDGES','all')
         if mode not in ('all','bottom'): raise ValueError('Invalid edge mode')
+        if not reserve_job(): return respond(start,'429 Too Many Requests',{'error':'Hourly beta capacity reached; please use the local tool or try again later'})
         with tempfile.TemporaryDirectory(prefix='pdfworkbench-') as tmp:
             src,dst=Path(tmp)/'original.pdf',Path(tmp)/'processed.pdf'
             copy_exact(e['wsgi.input'],src,first)
