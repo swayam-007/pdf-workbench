@@ -1,0 +1,19 @@
+{
+  "name": "pdf-workbench-browser",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "dev": "vite",
+    "test": "node --test engine.test.mjs",
+    "build": "npm test && vite build"
+  },
+  "dependencies": {
+    "mupdf": "^1.26.4",
+    "pdf-lib": "1.17.1"
+  },
+  "devDependencies": {
+    "vite": "^6.4.0"
+  }
+}
