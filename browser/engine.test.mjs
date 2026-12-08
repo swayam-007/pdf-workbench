@@ -80,3 +80,27 @@ test('image-heavy 86-page removal retains full verification',async()=>{
  console.log('86-page synthetic image batch verified in '+((performance.now()-start)/1000).toFixed(2)+' seconds');
  assert.equal(r.report.status,'PASS',JSON.stringify(r.report.issues));assert.equal(r.report.removed,86);assert.ok(r.bytes);
 });
+
+test('verification rejects a changed vector drawing even when text is identical',async()=>{
+ const a=await fixture();const d=await PDFDocument.load(a);
+ d.getPage(0).drawRectangle({x:150,y:520,width:20,height:10,color:rgb(1,0,0)});
+ const b=await d.save({updateFieldAppearances:false});
+ const r=await run(a,b,'verify');
+ assert.equal(r.report.status,'FAIL');
+ assert.ok(r.report.issues.some(x=>x.includes('Rendered pixels changed')));
+});
+test('verification rejects a changed embedded image even with the same placement',async()=>{
+ const {deflateSync}=await import('node:zlib');
+ const {crc32}=await import('./batch-zip.js');
+ function png(color){
+  const chunk=(type,data)=>{const t=Buffer.from(type),head=Buffer.alloc(4),tail=Buffer.alloc(4);head.writeUInt32BE(data.length);tail.writeUInt32BE(crc32(Buffer.concat([t,data])));return Buffer.concat([head,t,data,tail]);};
+  const ih=Buffer.alloc(13);ih.writeUInt32BE(2,0);ih.writeUInt32BE(1,4);ih[8]=8;ih[9]=2;
+  return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',ih),chunk('IDAT',deflateSync(Buffer.from([0,...color,...color]))),chunk('IEND',Buffer.alloc(0))]);
+ }
+ async function doc(color){
+  const d=await PDFDocument.load(await fixture());const im=await d.embedPng(png(color));
+  d.getPage(0).drawImage(im,{x:50,y:300,width:120,height:60});return d.save();
+ }
+ const r=await run(await doc([20,40,60]),await doc([20,40,61]),'verify');
+ assert.equal(r.report.status,'FAIL');assert.ok(r.report.issues.some(x=>x.includes('Decoded image data or placement changed')));
+});
