@@ -41,5 +41,17 @@ try{
  console.log(results);assert.match(results,/PASS/);assert.match(results,/3 removed/);
  assert.equal(await page.getByText('Download processed PDF',{exact:true}).count(),1);
  assert.equal(requests.filter(r=>r.method==='POST').length,0);
- console.log('Chromium smoke test passed: worker startup, local processing, CSP, no upload POST.');
+ await page.locator('#files').setInputFiles([{name:'first.pdf',mimeType:'application/pdf',buffer:Buffer.from(bytes)},{name:'second.pdf',mimeType:'application/pdf',buffer:Buffer.from(bytes)}]);
+ await page.locator('#start').click();
+ await page.waitForFunction(()=>!document.getElementById('start').disabled,{},{timeout:90000});
+ assert.match(await page.locator('#results').innerText(),/2 of 2 PDFs available/);
+ const link=page.getByText('Download all processed PDFs (ZIP)',{exact:true});
+ assert.equal(await link.count(),1);
+ const [archive]=await Promise.all([page.waitForEvent('download'),link.click()]);
+ assert.equal(archive.suggestedFilename(),'Processed PDFs.zip');
+ const zip=await readFile(await archive.path());
+ assert.equal(zip.readUInt32LE(0),0x04034b50);
+ assert.equal(zip.readUInt16LE(zip.length-12),2);
+ assert.equal(requests.filter(r=>r.method==='POST').length,0);
+ console.log('Chromium smoke test passed: worker startup, local processing, batch ZIP, CSP, no upload POST.');
 }finally{await browser?.close();server.close();}
