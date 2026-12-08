@@ -26,14 +26,23 @@ function process(original,other,action,mode,item){
   try{
    heartbeat(stage);
    clock=setInterval(()=>{detail.textContent=stage+' · '+Math.floor((performance.now()-started)/1000)+'s elapsed'+(performance.now()-last>15000?' · still working on this step':'');},1000);
-   worker=new Worker(new URL('./worker.js',import.meta.url),{type:'module'});
-   worker.onmessage=({data:m})=>{
-    if(m.type==='stage'||m.type==='progress'){heartbeat(m.message);if(m.type==='progress'){$('progress').max=m.total;$('progress').value=m.current;}return;}
-    if(m.type==='error')finish(Error(m.message));else if(m.type==='done'){detail.textContent='Completed in '+((performance.now()-started)/1000).toFixed(1)+'s';finish(null,m);}
-   };
-   worker.onerror=e=>finish(Error(e.message||'Browser worker failed to start. Open the developer console for details.'));
-   worker.onmessageerror=()=>finish(Error('Could not read browser worker result.'));
-   worker.postMessage({original,other,action,mode},other?[original,other]:[original]);
+   function launch(phase,second,editInfo){
+    worker=new Worker(new URL('./worker.js',import.meta.url),{type:'module'});
+    worker.onmessage=({data:m})=>{
+     if(m.type==='stage'||m.type==='progress'){heartbeat(m.message);if(m.type==='progress'){$('progress').max=m.total;$('progress').value=m.current;}return;}
+     if(m.type==='edited'){
+      worker.terminate();worker=null;
+      heartbeat('Starting verification with fresh memory…');
+      try{launch('finalize',m.bytes,m.editInfo);}catch(e){finish(e);}
+      return;
+     }
+     if(m.type==='error')finish(Error(m.message));else if(m.type==='done'){detail.textContent='Completed in '+((performance.now()-started)/1000).toFixed(1)+'s';finish(null,m);}
+    };
+    worker.onerror=e=>finish(Error(e.message||'Browser worker failed to start. Open the developer console for details.'));
+    worker.onmessageerror=()=>finish(Error('Could not read browser worker result.'));
+    worker.postMessage({original,other:second,action,mode,phase,editInfo},second instanceof ArrayBuffer?[second]:[]);
+   }
+   launch(original.size>=32*1024*1024&&!action.startsWith('verify')?'edit':'normal',other);
   }catch(e){finish(e);}
  });
 }
@@ -55,7 +64,7 @@ $('start').onclick=async()=>{
    try{
     if(f.size>256*1024*1024||(action.startsWith('verify')&&other.size>256*1024*1024))throw Error('256 MiB per PDF limit.');
     $('status').textContent='Reading '+f.name;
-    const original=await f.arrayBuffer(),second=action.startsWith('verify')?await other.arrayBuffer():null;
+    const original=f,second=action.startsWith('verify')?other:null;
     if(cancelled)break;
     const result=await process(original,second,action,mode,item),r=result.report;
     const status=text(item,'p',r.status+' | '+r.pages+' pages | '+(r.removed??0)+' removed | '+(r.added??0)+' numbered | '+(r.remaining??0)+' old numbers remaining');status.className=r.status.toLowerCase();
@@ -67,7 +76,7 @@ $('start').onclick=async()=>{
       else download(item,new Blob([result.bytes],{type:'application/pdf'}),f.name,'Download processed PDF');
     }
     download(item,new Blob([JSON.stringify(r,null,2)],{type:'application/json'}),f.name+'.verification.json','Verification report');
-   }catch(e){text(item,'p','FAIL: '+e.message).className='fail';}
+   }catch(e){const message=/realloc|out of memory|allocation failed|memory access out of bounds/i.test(e.message)?'Browser ran out of memory. No unverified PDF was released. Try this file by itself, or use the desktop tool.':e.message;text(item,'p','FAIL: '+message).className='fail';}
   }
   if(batch){
    summary.replaceChildren();text(summary,'strong','Batch download');
