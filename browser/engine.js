@@ -20,10 +20,10 @@ function open(bytes){
   if(d.countPages()<1||d.countPages()>200){close(d);throw Error('Maximum 200 pages per PDF.');}
   return d;
 }
-function snapshot(p){
+function snapshot(p,source=p){
   const bounds=Array.from(p.getBounds());
   if((bounds[2]-bounds[0])*(bounds[3]-bounds[1])>12000000)throw Error('Page too large for safe browser rendering.');
-  const st=p.toStructuredText('preserve-spans');
+  const st=source.toStructuredText('preserve-spans');
   try{
     const lines=JSON.parse(st.asJSON()).blocks.filter(b=>b.type==='text').flatMap(b=>b.lines.map(l=>({text:l.text.trim(),box:rect(l.bbox)}))).filter(l=>l.text);
     return {bounds,lines};
@@ -45,8 +45,8 @@ function metadata(p){
     return {link,ann,widgets,geom};
   }finally{close(o);}
 }
-async function imageInfo(p){
-  const st=p.toStructuredText('preserve-images');
+async function imageInfo(p,source=p){
+  const st=source.toStructuredText('preserve-images');
   const pending=[],result=[];
   try{
     st.walk({onImageBlock:(bbox,matrix,image)=>pending.push({box:round(bbox),matrix:round(matrix),image})});
@@ -88,19 +88,27 @@ function outside(a,b,mask){
   }
   return true;
 }
-// Keep both native pixmaps alive during comparison: avoid copying whole rendered pages into JS.
-function compareRendered(p,q,mask,progress,i,n){
-  let first,second;
+// Interpret each PDF page once, then reuse its in-memory display list for
+// text extraction, full-resolution image digests and the same 72-DPI rendering.
+// Only one display list is kept alive at a time.
+async function capturePage(p,progress,i,n,label){
+  let list,pixmap;
   try{
-    progress('Rendering original page '+i+' / '+n,i,n);
-    first=p.toPixmap(ID,mupdf.ColorSpace.DeviceRGB,false,true);
-    progress('Rendering processed page '+i+' / '+n,i,n);
-    second=q.toPixmap(ID,mupdf.ColorSpace.DeviceRGB,false,true);
-    // Obtain both views after native allocations have completed (WASM memory can grow).
-    const view=pm=>({w:pm.getWidth(),h:pm.getHeight(),stride:pm.getStride(),x:pm.getX(),y:pm.getY(),bytes:pm.getPixels()});
-    progress('Comparing rendered pixels '+i+' / '+n,i,n);
-    return outside(view(first),view(second),mask);
-  }finally{close(first);close(second);}
+    progress('Reading '+label+' page '+i+' / '+n,i,n);
+    list=p.toDisplayList(true);
+    const info=snapshot(p,list),meta=metadata(p);
+    progress('Verifying '+label+' images on page '+i+' / '+n,i,n);
+    const images=await imageInfo(p,list);
+    progress('Rendering '+label+' page '+i+' / '+n,i,n);
+    pixmap=list.toPixmap(ID,mupdf.ColorSpace.DeviceRGB,false);
+    return {info,meta,images,pixmap};
+  }catch(e){close(pixmap);throw e;}finally{close(list);}
+}
+function compareCaptured(first,second,mask,progress,i,n){
+  // Read both WASM views only after allocations have completed.
+  const view=pm=>({w:pm.getWidth(),h:pm.getHeight(),stride:pm.getStride(),x:pm.getX(),y:pm.getY(),bytes:pm.getPixels()});
+  progress('Comparing rendered pixels '+i+' / '+n,i,n);
+  return outside(view(first),view(second),mask);
 }
 function blankPixels(a,r,scale=1){
   const x0=Math.floor(r[0]*scale-a.x),x1=Math.ceil(r[2]*scale-a.x);
@@ -147,16 +155,17 @@ async function verify(aBytes,bBytes,action,mode,progress){
     if(n!==b.countPages())return {status:'FAIL',issues:['Page count changed'],pages:n};
     for(let i=0;i<n;i++){
       progress('Verifying page '+(i+1)+' / '+n,i+1,n);
-      const p=a.loadPage(i),q=b.loadPage(i);
+      const p=a.loadPage(i),q=b.loadPage(i);let first,second;
       try{
-        const s=snapshot(p),t=snapshot(q),old=candidates(s,mode),next=candidates(t,mode);
+        first=await capturePage(p,progress,i+1,n,'original');
+        second=await capturePage(q,progress,i+1,n,'processed');
+        const s=first.info,t=second.info,old=candidates(s,mode),next=candidates(t,mode);
         const fail=x=>issues.push('Page '+(i+1)+': '+x);
         if(!equal(s.bounds,t.bounds))fail('Page dimensions changed');
         const non=(x,nums)=>x.lines.filter(l=>!nums.includes(l)).map(l=>[l.text,round(l.box)]);
         if(!equal(non(s,old),non(t,next)))fail('Non-number text or position changed');
-        if(!equal(metadata(p),metadata(q)))fail('Page geometry, links, annotations or widgets changed');
-        progress('Verifying images on page '+(i+1)+' / '+n,i+1,n);
-        if(!equal(await imageInfo(p),await imageInfo(q)))fail('Decoded image data or placement changed');
+        if(!equal(first.meta,second.meta))fail('Page geometry, links, annotations or widgets changed');
+        if(!equal(first.images,second.images))fail('Decoded image data or placement changed');
         const numbered=action==='add'||action==='replace'||action==='verify-numbered';
         const same=(x,y)=>x.text===y.text&&equal(round(x.box),round(y.box));
         let mask=old.filter(x=>!next.some(y=>same(x,y))).map(x=>x.box);
@@ -171,8 +180,8 @@ async function verify(aBytes,bBytes,action,mode,progress){
           remaining+=next.length;
           if(next.some(x=>!old.some(y=>same(x,y))))fail('Unexpected new numbering');
         }
-        if(!compareRendered(p,q,mask,progress,i+1,n))fail('Rendered pixels changed outside allowed number areas');
-      }finally{close(p);close(q);trimCache();}
+        if(!compareCaptured(first.pixmap,second.pixmap,mask,progress,i+1,n))fail('Rendered pixels changed outside allowed number areas');
+      }finally{close(first?.pixmap);close(second?.pixmap);close(p);close(q);trimCache();}
     }
     return {status:issues.length?'FAIL':remaining||(!['add','replace','verify-numbered'].includes(action)&&unidentified)?'REVIEW':'PASS',pages:n,removed,added,remaining,unidentified,issues};
   }finally{close(a);close(b);}
