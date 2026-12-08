@@ -3,7 +3,7 @@ import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {resolve,extname} from 'node:path';
 import assert from 'node:assert/strict';
-import {PDFDocument,StandardFonts} from 'pdf-lib';
+import {PDFDocument,StandardFonts,PDFName} from 'pdf-lib';
 const base=resolve('dist');
 const headers={
  'Content-Security-Policy':"default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self'; style-src 'self'; img-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'",
@@ -53,5 +53,17 @@ try{
  assert.equal(zip.readUInt32LE(0),0x04034b50);
  assert.equal(zip.readUInt16LE(zip.length-12),2);
  assert.equal(requests.filter(r=>r.method==='POST').length,0);
- console.log('Chromium smoke test passed: worker startup, local processing, batch ZIP, CSP, no upload POST.');
+ // A large raw stream forces the actual large-file two-worker path without private documents.
+ const large=await PDFDocument.load(bytes);
+ const raw=large.context.register(large.context.stream(new Uint8Array(34*1024*1024),{}));
+ large.catalog.set(PDFName.of('SyntheticLargeStream'),raw);
+ const big=await large.save({useObjectStreams:false,updateFieldAppearances:false});
+ assert.ok(big.length>32*1024*1024);
+ await page.locator('#files').setInputFiles({name:'large-local-test.pdf',mimeType:'application/pdf',buffer:Buffer.from(big)});
+ await page.locator('#start').click();
+ await page.waitForFunction(()=>!document.getElementById('start').disabled,{},{timeout:90000});
+ const largeResult=await page.locator('#results').innerText();
+ console.log(largeResult);assert.match(largeResult,/PASS/);assert.match(largeResult,/3 removed/);
+ assert.equal(requests.filter(r=>r.method==='POST').length,0);
+ console.log('Chromium smoke test passed: worker startup, random-access local input, large-file fresh verification heap, batch ZIP, CSP, no upload POST.');
 }finally{await browser?.close();server.close();}
