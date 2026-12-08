@@ -22,3 +22,22 @@ test('remove page numbers from a PDF containing a signature widget',async()=>{
  const result=await run(original,null,'remove');assert.equal(result.report.status,'PASS');assert.equal(result.report.removed,2);assert.ok(result.bytes);assert.deepEqual(result.report.signaturePages,[1]);
  const output=await PDFDocument.load(result.bytes);assert.equal(output.getForm().getSignature('ApprovalSignature').getName(),'ApprovalSignature');
 });
+
+test('batch ZIP preserves PDF bytes and original filenames',async()=>{
+ const {makeZip,crc32}=await import('./batch-zip.js');
+ assert.equal(crc32(new TextEncoder().encode('123456789')),0xcbf43926);
+ const a=await fixture(),b=await fixture({n:3});
+ const zip=new Uint8Array(await makeZip([{name:'First document.pdf',bytes:a},{name:'Second document.pdf',bytes:b}]).arrayBuffer());
+ const v=new DataView(zip.buffer),dec=new TextDecoder();let offset=0;
+ for(const [name,bytes] of [['First document.pdf',a],['Second document.pdf',b]]){
+  assert.equal(v.getUint32(offset,true),0x04034b50);
+  const size=v.getUint32(offset+18,true),len=v.getUint16(offset+26,true);
+  assert.equal(dec.decode(zip.subarray(offset+30,offset+30+len)),'Processed PDFs/'+name);
+  assert.equal(size,bytes.length);
+  assert.deepEqual(zip.subarray(offset+30+len,offset+30+len+size),bytes);
+  offset+=30+len+size;
+ }
+ assert.equal(v.getUint32(offset,true),0x02014b50);
+ assert.equal(v.getUint32(zip.length-22,true),0x06054b50);
+ assert.equal(v.getUint16(zip.length-12,true),2);
+});
