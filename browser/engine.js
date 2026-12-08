@@ -4,7 +4,7 @@ import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 const NUMBER=/^Page\s+\d+\s+(?:of|\/)\s*\d+$/i;
 const ID=[1,0,0,1,0,0];
 const close=x=>x?.destroy?.();
-const trimCache=()=>{if(typeof mupdf.shrinkStore==='function')mupdf.shrinkStore(50);};
+const trimCache=()=>{if(typeof mupdf.shrinkStore==='function')mupdf.shrinkStore(25);};
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const round=a=>Array.from(a,x=>Math.round(x*1000)/1000);
 const overlap=(a,b)=>a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3];
@@ -29,24 +29,36 @@ function snapshot(p){
     return {bounds,lines};
   }finally{close(st);}
 }
+// Release native WASM handles immediately rather than relying on GC.
+function mapHandles(items,fn){
+  try{return items.map(fn);}finally{for(const item of items)close(item);}
+}
 function metadata(p){
-  const link=p.getLinks().map(l=>[round(l.getBounds()),l.getURI()]);
-  const ann=p.getAnnotations().map(a=>[a.getType(),round(a.getBounds()),a.getContents()]);
-  const widgets=p.getWidgets().map(w=>[w.getFieldType(),w.getName(),w.getValue(),round(w.getBounds())]);
+  const link=mapHandles(p.getLinks(),l=>[round(l.getBounds()),l.getURI()]);
+  const ann=mapHandles(p.getAnnotations(),a=>[a.getType(),round(a.getBounds()),a.getContents()]);
+  const widgets=mapHandles(p.getWidgets(),w=>[w.getFieldType(),w.getName(),w.getValue(),round(w.getBounds())]);
   const o=p.getObject();
-  const geom=['MediaBox','CropBox','Rotate','UserUnit','BleedBox','TrimBox','ArtBox'].map(k=>o.getInheritable(k).toString());
-  return {link,ann,widgets,geom};
+  try{
+    const geom=['MediaBox','CropBox','Rotate','UserUnit','BleedBox','TrimBox','ArtBox'].map(k=>{
+      const v=o.getInheritable(k);try{return v.toString();}finally{if(!v.isNull())close(v);}
+    });
+    return {link,ann,widgets,geom};
+  }finally{close(o);}
 }
 async function imageInfo(p){
   const st=p.toStructuredText('preserve-images');
-  const images=[];
+  const pending=[],result=[];
   try{
-    st.walk({onImageBlock:(bbox,matrix,image)=>{
-      const pix=image.toPixmap();
-      try{const bytes=new Uint8Array(pix.getPixels());images.push({box:round(bbox),matrix:round(matrix),w:pix.getWidth(),h:pix.getHeight(),digest:hash(bytes)});}finally{close(pix);}
-    }});
-    return await Promise.all(images.map(async x=>({...x,digest:await x.digest})));
-  }finally{close(st);}
+    st.walk({onImageBlock:(bbox,matrix,image)=>pending.push({box:round(bbox),matrix:round(matrix),image})});
+    // One full-resolution decoded image and digest at a time, avoiding concurrent large allocations.
+    for(const item of pending){
+      const pix=item.image.toPixmap();let digest,w,h;
+      try{w=pix.getWidth();h=pix.getHeight();digest=await hash(pix.getPixels());}
+      finally{close(pix);close(item.image);item.image=null;}
+      result.push({box:item.box,matrix:item.matrix,w,h,digest});
+    }
+    return result;
+  }finally{for(const item of pending)close(item.image);close(st);}
 }
 function pixels(p,matrix=ID){
   const pm=p.toPixmap(matrix,mupdf.ColorSpace.DeviceRGB,false,true);
@@ -75,6 +87,20 @@ function outside(a,b,mask){
     }
   }
   return true;
+}
+// Keep both native pixmaps alive during comparison: avoid copying whole rendered pages into JS.
+function compareRendered(p,q,mask,progress,i,n){
+  let first,second;
+  try{
+    progress('Rendering original page '+i+' / '+n,i,n);
+    first=p.toPixmap(ID,mupdf.ColorSpace.DeviceRGB,false,true);
+    progress('Rendering processed page '+i+' / '+n,i,n);
+    second=q.toPixmap(ID,mupdf.ColorSpace.DeviceRGB,false,true);
+    // Obtain both views after native allocations have completed (WASM memory can grow).
+    const view=pm=>({w:pm.getWidth(),h:pm.getHeight(),stride:pm.getStride(),x:pm.getX(),y:pm.getY(),bytes:pm.getPixels()});
+    progress('Comparing rendered pixels '+i+' / '+n,i,n);
+    return outside(view(first),view(second),mask);
+  }finally{close(first);close(second);}
 }
 function blankPixels(a,r,scale=1){
   const x0=Math.floor(r[0]*scale-a.x),x1=Math.ceil(r[2]*scale-a.x);
@@ -145,9 +171,8 @@ async function verify(aBytes,bBytes,action,mode,progress){
           remaining+=next.length;
           if(next.some(x=>!old.some(y=>same(x,y))))fail('Unexpected new numbering');
         }
-        progress('Comparing rendered page '+(i+1)+' / '+n,i+1,n);
-        if(!outside(pixels(p),pixels(q),mask))fail('Rendered pixels changed outside allowed number areas');
-      }finally{close(p);close(q);if(i%4===3)trimCache();}
+        if(!compareRendered(p,q,mask,progress,i+1,n))fail('Rendered pixels changed outside allowed number areas');
+      }finally{close(p);close(q);trimCache();}
     }
     return {status:issues.length?'FAIL':remaining||(!['add','replace','verify-numbered'].includes(action)&&unidentified)?'REVIEW':'PASS',pages:n,removed,added,remaining,unidentified,issues};
   }finally{close(a);close(b);}
@@ -182,7 +207,7 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
           const a=p.createAnnotation('Redact');a.setRect(l.box);close(a);safe++;
         }
         if(safe){p.applyRedactions(false,0,0,0);changes+=safe;}
-      }finally{close(p);}
+      }finally{close(p);if(i%4===3)trimCache();}
     }
     progress('Saving edited PDF',n,n);
     if(changes){const buf=d.saveToBuffer('garbage=0');try{out=new Uint8Array(buf.asUint8Array());}finally{close(buf);}}else out=new Uint8Array(original);
