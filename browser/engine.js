@@ -128,6 +128,7 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
   if(original.byteLength>256*1024*1024||other?.byteLength>256*1024*1024)throw Error('Maximum 256 MiB per PDF.');
   if(action.startsWith('verify'))return {report:await verify(original,other,action,mode,progress)};
   let d=open(original),out,changes=0;
+  const notes=[],signaturePages=[];
   const n=d.countPages();
   try{
     for(let i=0;i<n;i++){
@@ -136,16 +137,22 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
       try{
         const s=snapshot(p),all=candidates(s,'all'),nums=candidates(s,mode);
         const m=metadata(p);
-        if(m.widgets.some(w=>String(w[0]).toLowerCase().includes('signature')))throw Error('Signed or signature-field PDF not supported.');
+        if(m.widgets.some(w=>/signature|^sig$/i.test(String(w[0]))))signaturePages.push(i+1);
         if(action==='add'&&all.length)throw Error('Existing page numbers found. Choose Replace.');
         if(action==='add'||!nums.length)continue;
-        if(m.ann.some(a=>/redact/i.test(a[0])))throw Error('Existing redaction annotations found.');
-        for(const l of nums){
-          if(s.lines.some(x=>x!==l&&overlap(x.box,l.box))||[...m.link.map(x=>x[0]),...m.ann.map(x=>x[1]),...m.widgets.map(x=>x[3])].some(x=>overlap(x,l.box)))throw Error('Number overlaps other content on page '+(i+1));
-          const a=p.createAnnotation('Redact');a.setRect(l.box);close(a);
+        if(m.ann.some(a=>/redact/i.test(a[0]))){
+          notes.push('Page '+(i+1)+': existing redaction annotation; skipped to avoid applying unrelated redactions.');
+          continue;
         }
-        p.applyRedactions(false,0,0,0);
-        changes+=nums.length;
+        let safe=0;
+        for(const l of nums){
+          if(s.lines.some(x=>x!==l&&overlap(x.box,l.box))||[...m.link.map(x=>x[0]),...m.ann.map(x=>x[1]),...m.widgets.map(x=>x[3])].some(x=>overlap(x,l.box))){
+            notes.push('Page '+(i+1)+': page number overlaps other text or an interactive field; left unchanged.');
+            continue;
+          }
+          const a=p.createAnnotation('Redact');a.setRect(l.box);close(a);safe++;
+        }
+        if(safe){p.applyRedactions(false,0,0,0);changes+=safe;}
       }finally{close(p);}
     }
     progress('Saving edited PDF',n,n);
@@ -180,5 +187,9 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
   }
   const report=await verify(original,out,action,action==='remove'?mode:'all',progress);
   if(action==='remove'&&report.removed!==changes){report.status='FAIL';report.issues.push('Removal count mismatch');}
+  report.notes=notes;
+  report.signaturePages=signaturePages;
+  report.warnings=signaturePages.length?['Signature fields detected on page(s) '+signaturePages.join(', ')+'. Visible appearances and field properties are checked, but editing may invalidate cryptographic signatures. Retain the original signed PDF.']:[];
+  if(notes.length&&report.status==='PASS')report.status='REVIEW';
   return {report,bytes:report.status==='FAIL'?null:out};
 }
