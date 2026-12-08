@@ -163,7 +163,7 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
       progress('Inspecting page '+(i+1)+' / '+n,i+1,n);
       const p=d.loadPage(i);
       try{
-        const s=snapshot(p),all=candidates(s,'all'),nums=candidates(s,action==='replace'?'all':mode);
+        const s=snapshot(p),all=candidates(s,'all'),nums=candidates(s,mode);
         originalNumberBoxes[i]=all.map(l=>l.box);
         const m=metadata(p);
         if(m.widgets.some(w=>/signature|^sig$/i.test(String(w[0]))))signaturePages.push(i+1);
