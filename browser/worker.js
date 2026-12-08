@@ -10,7 +10,10 @@ self.onmessage=async({data})=>{
       ?await finalize(original,other,data.action,data.mode,data.editInfo,progress)
       :await run(original,other,data.action,data.mode,progress,data.phase==='edit');
     const type=data.phase==='edit'?'edited':'done';
-    if(result.bytes){
+    if(data.phase==='finalize'&&other instanceof Blob){
+      // The verified file already exists in local storage. Do not send it back through RAM.
+      self.postMessage({type,report:result.report});
+    }else if(result.bytes){
       const a=result.bytes;
       const bytes=a.byteOffset===0&&a.byteLength===a.buffer.byteLength?a.buffer:a.buffer.slice(a.byteOffset,a.byteOffset+a.byteLength);
       self.postMessage({type,report:result.report,editInfo:result.editInfo,bytes},[bytes]);
