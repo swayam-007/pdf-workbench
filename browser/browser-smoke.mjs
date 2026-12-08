@@ -65,7 +65,13 @@ try{
  const largeResult=await page.locator('#results').innerText();
  console.log(largeResult);assert.match(largeResult,/PASS/);assert.match(largeResult,/3 removed/);
  assert.equal(requests.filter(r=>r.method==='POST').length,0);
- await page.locator('#files').setInputFiles([1,2,3].map(i=>({name:'large-'+i+'.pdf',mimeType:'application/pdf',buffer:Buffer.from(big)})));
+ const {mkdtemp,writeFile,rm}=await import('node:fs/promises');
+ const {tmpdir}=await import('node:os');
+ const fixtureDir=await mkdtemp(resolve(tmpdir(),'pdf-batch-'));
+ const paths=[1,2,3].map(i=>resolve(fixtureDir,'large-'+i+'.pdf'));
+ try{
+ for(const path of paths)await writeFile(path,big);
+ await page.locator('#files').setInputFiles(paths);
  await page.locator('#start').click();
  await page.waitForFunction(()=>!document.getElementById('start').disabled,{},{timeout:120000});
  const batchResult=await page.locator('#results').innerText();
@@ -80,4 +86,5 @@ try{
  assert.equal(await page.evaluate(async()=>{const root=await navigator.storage.getDirectory();let n=0;for await(const [name] of root.entries())if(name.startsWith('pdf-workbench-'))n++;return n;}),0);
  assert.equal(requests.filter(r=>r.method==='POST').length,0);
  console.log('Chromium smoke test passed: worker startup, random-access input, three large PDFs, disk-backed ZIP CRC, local cleanup, CSP, no upload POST.');
+ }finally{await rm(fixtureDir,{recursive:true,force:true});}
 }finally{await browser?.close();server.close();}
