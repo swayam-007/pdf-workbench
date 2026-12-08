@@ -56,6 +56,8 @@ $('start').onclick=async()=>{
     const result=await process(original,second,action,mode,item),r=result.report;
     const status=text(item,'p',r.status+' | '+r.pages+' pages | '+(r.removed??0)+' removed | '+(r.added??0)+' numbered | '+(r.remaining??0)+' old numbers remaining');status.className=r.status.toLowerCase();
     if(r.status==='REVIEW')text(item,'p','Some pages had no recognized number or retained numbers. Review manually.');
+    if(r.warnings?.length)text(item,'p',r.warnings.join(' ')).className='review';
+    if(r.notes?.length)text(item,'pre',r.notes.join('\n'));
     if(r.issues?.length)text(item,'pre',r.issues.join('\n'));
     if(result.bytes&&r.status!=='FAIL')download(item,new Blob([result.bytes],{type:'application/pdf'}),f.name,'Download processed PDF');
     download(item,new Blob([JSON.stringify(r,null,2)],{type:'application/json'}),f.name+'.verification.json','Verification report');
