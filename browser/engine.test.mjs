@@ -61,3 +61,22 @@ test('batch ZIP preserves PDF bytes and original filenames',async()=>{
  assert.equal(v.getUint32(zip.length-22,true),0x06054b50);
  assert.equal(v.getUint16(zip.length-12,true),2);
 });
+
+test('image-heavy 86-page removal retains full verification',async()=>{
+ const {deflateSync}=await import('node:zlib');
+ const {crc32}=await import('./batch-zip.js');
+ const chunk=(type,data)=>{
+  const t=Buffer.from(type),head=Buffer.alloc(4),tail=Buffer.alloc(4);
+  head.writeUInt32BE(data.length);tail.writeUInt32BE(crc32(Buffer.concat([t,data])));
+  return Buffer.concat([head,t,data,tail]);
+ };
+ const w=512,h=512,header=Buffer.alloc(13);header.writeUInt32BE(w,0);header.writeUInt32BE(h,4);header[8]=8;header[9]=2;
+ const raw=Buffer.alloc(h*(w*3+1));
+ for(let y=0;y<h;y++)for(let x=0;x<w;x++){const k=y*(w*3+1)+1+x*3;raw[k]=x%256;raw[k+1]=y%256;raw[k+2]=(x*y)%256;}
+ const png=Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),chunk('IDAT',deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
+ const d=await PDFDocument.create(),font=await d.embedFont(StandardFonts.Helvetica),im=await d.embedPng(png);
+ for(let i=0;i<86;i++){const p=d.addPage([612,792]);p.drawImage(im,{x:40,y:220,width:530,height:430});p.drawText('Inspection record '+i,{x:40,y:700,size:12,font});p.drawText('Page '+(i+1)+' of 86',{x:505,y:15,size:9,font});}
+ const start=performance.now(),r=await run(await d.save(),null,'remove');
+ console.log('86-page synthetic image batch verified in '+((performance.now()-start)/1000).toFixed(2)+' seconds');
+ assert.equal(r.report.status,'PASS',JSON.stringify(r.report.issues));assert.equal(r.report.removed,86);assert.ok(r.bytes);
+});
