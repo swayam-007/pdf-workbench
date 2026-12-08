@@ -4,6 +4,7 @@ import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
 const NUMBER=/^Page\s+\d+\s+(?:of|\/)\s*\d+$/i;
 const ID=[1,0,0,1,0,0];
 const close=x=>x?.destroy?.();
+const trimCache=()=>{if(typeof mupdf.shrinkStore==='function')mupdf.shrinkStore(50);};
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const round=a=>Array.from(a,x=>Math.round(x*1000)/1000);
 const overlap=(a,b)=>a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3];
@@ -51,13 +52,25 @@ function pixels(p){
   const pm=p.toPixmap(ID,mupdf.ColorSpace.DeviceRGB,false,true);
   try{return {w:pm.getWidth(),h:pm.getHeight(),stride:pm.getStride(),x:pm.getX(),y:pm.getY(),bytes:new Uint8Array(pm.getPixels())};}finally{close(pm);}
 }
+// Compare exact RGB bytes in 32-bit chunks where aligned, without lowering DPI.
+function sameRange(a,b,start,end,aw,bw){
+  while(start<end&&(start&3)){if(a[start]!==b[start])return false;start++;}
+  let k=start>>>2,stop=end>>>2;
+  while(k<stop){if(aw[k]!==bw[k])return false;k++;}
+  start=stop*4>start?stop*4:start;
+  while(start<end){if(a[start]!==b[start])return false;start++;}
+  return true;
+}
 function outside(a,b,mask){
   if(!equal([a.w,a.h,a.stride,a.x,a.y],[b.w,b.h,b.stride,b.x,b.y]))return false;
+  const aw=new Uint32Array(a.bytes.buffer,a.bytes.byteOffset,Math.floor(a.bytes.byteLength/4));
+  const bw=new Uint32Array(b.bytes.buffer,b.bytes.byteOffset,Math.floor(b.bytes.byteLength/4));
+  if(!mask.length)return sameRange(a.bytes,b.bytes,0,a.bytes.length,aw,bw);
   for(let y=0;y<a.h;y++){
     const intervals=mask.filter(r=>y+a.y>=r[1]-2&&y+a.y<=r[3]+2).map(r=>[Math.max(0,Math.floor(r[0]-a.x-2)),Math.min(a.w,Math.ceil(r[2]-a.x+2))]).sort((a,b)=>a[0]-b[0]);
     let x=0;
     for(const [s,e] of [...intervals,[a.w,a.w]]){
-      for(let k=x*3;k<s*3;k++)if(a.bytes[y*a.stride+k]!==b.bytes[y*b.stride+k])return false;
+      if(s>x&&!sameRange(a.bytes,b.bytes,y*a.stride+x*3,y*a.stride+s*3,aw,bw))return false;
       x=Math.max(x,e);
     }
   }
@@ -88,6 +101,7 @@ async function verify(aBytes,bBytes,action,mode,progress){
         const non=(x,nums)=>x.lines.filter(l=>!nums.includes(l)).map(l=>[l.text,round(l.box)]);
         if(!equal(non(s,old),non(t,next)))fail('Non-number text or position changed');
         if(!equal(metadata(p),metadata(q)))fail('Page geometry, links, annotations or widgets changed');
+        progress('Verifying images on page '+(i+1)+' / '+n,i+1,n);
         if(!equal(await imageInfo(p),await imageInfo(q)))fail('Decoded image data or placement changed');
         const numbered=action==='add'||action==='replace'||action==='verify-numbered';
         const same=(x,y)=>x.text===y.text&&equal(round(x.box),round(y.box));
@@ -103,8 +117,9 @@ async function verify(aBytes,bBytes,action,mode,progress){
           remaining+=next.length;
           if(next.some(x=>!old.some(y=>same(x,y))))fail('Unexpected new numbering');
         }
+        progress('Comparing rendered page '+(i+1)+' / '+n,i+1,n);
         if(!outside(pixels(p),pixels(q),mask))fail('Rendered pixels changed outside allowed number areas');
-      }finally{close(p);close(q);}
+      }finally{close(p);close(q);if(i%4===3)trimCache();}
     }
     return {status:issues.length?'FAIL':remaining||(!['add','replace','verify-numbered'].includes(action)&&unidentified)?'REVIEW':'PASS',pages:n,removed,added,remaining,unidentified,issues};
   }finally{close(a);close(b);}
@@ -133,8 +148,9 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
         changes+=nums.length;
       }finally{close(p);}
     }
+    progress('Saving edited PDF',n,n);
     if(changes){const buf=d.saveToBuffer('garbage=0');try{out=new Uint8Array(buf.asUint8Array());}finally{close(buf);}}else out=new Uint8Array(original);
-  }finally{close(d);}
+  }finally{close(d);trimCache();}
   if(action==='add'||action==='replace'){
     d=open(out);
     try{
