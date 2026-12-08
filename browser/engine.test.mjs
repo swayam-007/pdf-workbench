@@ -10,7 +10,27 @@ async function fixture({n=2,numbered=true,blocked=false,modified=false,rotated=f
 test('remove numbers and keep body',async()=>{const a=await fixture();const r=await run(a,null,'remove');assert.equal(r.report.status,'PASS');assert.equal(r.report.removed,2);assert.ok(r.bytes);});
 test('add sequential numbers',async()=>{const r=await run(await fixture({numbered:false}),null,'add');assert.equal(r.report.status,'PASS');assert.equal(r.report.added,2);});
 test('replace old numbers',async()=>{const r=await run(await fixture(),null,'replace');assert.equal(r.report.status,'PASS');assert.equal(r.report.added,2);});
-test('reject occupied footer',async()=>{await assert.rejects(()=>runPromise(),/occupied/);async function runPromise(){return run(await fixture({numbered:false,blocked:true}),null,'add');}});
+test('add numbers using alternate clear footer when bottom right is occupied',async()=>{
+ const r=await run(await fixture({numbered:false,blocked:true}),null,'add');
+ assert.equal(r.report.status,'PASS');assert.equal(r.report.added,2);assert.ok(r.bytes);
+ assert.equal(r.report.numberPositions.length,2);assert.ok(r.report.numberPositions.every(p=>p.alternate));
+});
+test('replace old numbers and find a clear position on one page with an occupied bottom right',async()=>{
+ const d=await PDFDocument.create(),font=await d.embedFont(StandardFonts.Helvetica);
+ for(let i=0;i<4;i++){
+  const p=d.addPage([612,792]);p.drawText('Engineering body text',{x:50,y:700,size:12,font});
+  p.drawText('Page '+(i+4)+' of 9',{x:60,y:15,size:9,font});
+  if(i===3)p.drawText('Original footer content must remain',{x:440,y:15,size:9,font});
+ }
+ const r=await run(await d.save(),null,'replace');
+ assert.equal(r.report.status,'PASS');assert.equal(r.report.removed,4);assert.equal(r.report.added,4);
+ assert.ok(r.report.numberPositions[3].alternate);assert.ok(r.bytes);
+});
+test('reject when the entire bottom margin is occupied',async()=>{
+ const d=await PDFDocument.create(),p=d.addPage([612,792]);p.drawRectangle({x:0,y:0,width:612,height:35,color:rgb(0,0,0)});
+ const bytes=await d.save();
+ await assert.rejects(()=>run(bytes,null,'add'),/No clear footer position on page 1/);
+});
 test('reject changed body',async()=>{const r=await run(await fixture(),await fixture({modified:true}),'verify');assert.equal(r.report.status,'FAIL');});
 test('reject excess pages',async()=>{await assert.rejects(async()=>run(await fixture({n:201}),null,'remove'),/200/);});
 
