@@ -65,5 +65,19 @@ try{
  const largeResult=await page.locator('#results').innerText();
  console.log(largeResult);assert.match(largeResult,/PASS/);assert.match(largeResult,/3 removed/);
  assert.equal(requests.filter(r=>r.method==='POST').length,0);
- console.log('Chromium smoke test passed: worker startup, random-access local input, large-file fresh verification heap, batch ZIP, CSP, no upload POST.');
+ await page.locator('#files').setInputFiles([1,2,3].map(i=>({name:'large-'+i+'.pdf',mimeType:'application/pdf',buffer:Buffer.from(big)})));
+ await page.locator('#start').click();
+ await page.waitForFunction(()=>!document.getElementById('start').disabled,{},{timeout:120000});
+ const batchResult=await page.locator('#results').innerText();
+ console.log(batchResult);assert.match(batchResult,/3 of 3 PDFs available/);
+ const [largeArchive]=await Promise.all([page.waitForEvent('download'),page.getByText('Download all processed PDFs (ZIP)',{exact:true}).click()]);
+ const archivePath=await largeArchive.path();
+ const {execFileSync}=await import('node:child_process');
+ // Python's independent standard ZIP reader verifies the streamed CRC and member names.
+ execFileSync('python3',['-c','import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; assert z.namelist()==["Processed PDFs/large-1.pdf","Processed PDFs/large-2.pdf","Processed PDFs/large-3.pdf"]; assert all(z.read(n)[:5]==b"%PDF-" for n in z.namelist())',archivePath]);
+ await page.getByRole('button',{name:'Clear local results'}).click();
+ await page.waitForFunction(()=>document.getElementById('status').textContent==='Local results cleared.');
+ assert.equal(await page.evaluate(async()=>{const root=await navigator.storage.getDirectory();let n=0;for await(const [name] of root.entries())if(name.startsWith('pdf-workbench-'))n++;return n;}),0);
+ assert.equal(requests.filter(r=>r.method==='POST').length,0);
+ console.log('Chromium smoke test passed: worker startup, random-access input, three large PDFs, disk-backed ZIP CRC, local cleanup, CSP, no upload POST.');
 }finally{await browser?.close();server.close();}
