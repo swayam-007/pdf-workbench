@@ -1,3 +1,4 @@
+import {makeZip} from './batch-zip.js';
 const $=id=>document.getElementById(id);
 let worker=null,busy=false,cancelled=false,urls=[],rejectCurrent=null;
 $('action').onchange=()=>{const pair=$('action').value.startsWith('verify');$('pair').hidden=!pair;$('files').multiple=!pair;};
@@ -43,6 +44,9 @@ $('start').onclick=async()=>{
  if(!files.length||(action.startsWith('verify')&&(files.length!==1||!other))){$('status').textContent='Select the required files.';return;}
  busy=true;cancelled=false;$('start').disabled=true;$('cancel').disabled=false;
  for(const u of urls)URL.revokeObjectURL(u);urls=[];$('results').replaceChildren();
+ const batch=files.length>1&&!action.startsWith('verify'), outputs=[];
+ const summary=batch?document.createElement('div'):null;
+ if(summary){summary.className='result';$('results').append(summary);text(summary,'strong','Batch download');text(summary,'p','Collecting processed PDFs…');}
  try{
   for(const f of files){
    if(cancelled)break;
@@ -56,13 +60,25 @@ $('start').onclick=async()=>{
     const result=await process(original,second,action,mode,item),r=result.report;
     const status=text(item,'p',r.status+' | '+r.pages+' pages | '+(r.removed??0)+' removed | '+(r.added??0)+' numbered | '+(r.remaining??0)+' old numbers remaining');status.className=r.status.toLowerCase();
     if(r.status==='REVIEW')text(item,'p','Some pages had no recognized number or retained numbers. Review manually.');
-    if(r.warnings?.length)text(item,'p',r.warnings.join(' ')).className='review';
     if(r.notes?.length)text(item,'pre',r.notes.join('\n'));
     if(r.issues?.length)text(item,'pre',r.issues.join('\n'));
-    if(result.bytes&&r.status!=='FAIL')download(item,new Blob([result.bytes],{type:'application/pdf'}),f.name,'Download processed PDF');
+    if(result.bytes&&r.status!=='FAIL'){
+      if(batch)outputs.push({name:f.name,bytes:result.bytes,item});
+      else download(item,new Blob([result.bytes],{type:'application/pdf'}),f.name,'Download processed PDF');
+    }
     download(item,new Blob([JSON.stringify(r,null,2)],{type:'application/json'}),f.name+'.verification.json','Verification report');
    }catch(e){text(item,'p','FAIL: '+e.message).className='fail';}
   }
-  $('status').textContent=cancelled?'Cancelled.':'Finished. Review the results below.';
+  if(batch){
+   summary.replaceChildren();text(summary,'strong','Batch download');
+   text(summary,'p',outputs.length+' of '+files.length+' PDFs available. '+(outputs.length!==files.length?'Unprocessed or failed files are excluded. ':'')+'Original filenames retained.');
+   if(outputs.length){
+    $('status').textContent='Preparing your ZIP folder locally…';
+    await new Promise(resolve=>setTimeout(resolve,0));
+    try{download(summary,makeZip(outputs),'Processed PDFs.zip','Download all processed PDFs (ZIP)');}
+    catch(e){text(summary,'p',e.message).className='review';for(const o of outputs)download(o.item,new Blob([o.bytes],{type:'application/pdf'}),o.name,'Download processed PDF');}
+   }
+  }
+  $('status').textContent=cancelled?'Cancelled. Completed files are available.':'Finished. Review the results below.';
  }finally{busy=false;$('start').disabled=false;$('cancel').disabled=true;}
 };
