@@ -5,6 +5,7 @@ const NUMBER=/^Page\s+\d+\s+(?:of|\/)\s*\d+$/i;
 const ID=[1,0,0,1,0,0];
 const close=x=>x?.destroy?.();
 const trimCache=()=>{if(typeof mupdf.shrinkStore==='function')mupdf.shrinkStore(25);};
+const clearCache=()=>{if(typeof mupdf.emptyStore==='function')mupdf.emptyStore();else trimCache();};
 const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const round=a=>Array.from(a,x=>Math.round(x*1000)/1000);
 const overlap=(a,b)=>a[0]<b[2]&&b[0]<a[2]&&a[1]<b[3]&&b[1]<a[3];
@@ -14,8 +15,25 @@ const edge=(r,b,mode)=>r[1]>=b[3]-35||(mode==='all'&&(r[3]<=b[1]+35||r[2]<=b[0]+
 const candidates=(s,mode)=>s.lines.filter(l=>NUMBER.test(l.text)&&edge(l.box,s.bounds,mode));
 const hex=bytes=>Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
 const hash=async bytes=>hex(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)));
+const inputSize=input=>input instanceof Blob?input.size:input.byteLength;
+const inputBytes=async input=>input instanceof Blob?new Uint8Array(await input.arrayBuffer()):new Uint8Array(input);
+// Random-access input stays outside the WASM heap. MuPDF only reads required ranges.
 function open(bytes){
-  let d=mupdf.Document.openDocument(bytes,'application/pdf');
+  const blob=bytes instanceof Blob;
+  const reader=blob?new FileReaderSync():null;
+  const size=inputSize(bytes);
+  const stream=new mupdf.Stream({
+    fileSize(){return size;},
+    read(memory,offset,length,position){
+      const count=Math.max(0,Math.min(length,size-position));
+      if(!count)return 0;
+      const chunk=blob?new Uint8Array(reader.readAsArrayBuffer(bytes.slice(position,position+count))):bytes.subarray(position,position+count);
+      memory.set(chunk,offset);return chunk.length;
+    },
+    close(){bytes=null;}
+  });
+  let d;
+  try{d=mupdf.Document.openDocument(stream,'application/pdf');}finally{close(stream);}
   if(!d.isPDF()||d.needsPassword()){close(d);throw Error('Only unencrypted PDFs are supported.');}
   if(d.countPages()<1||d.countPages()>200){close(d);throw Error('Maximum 200 pages per PDF.');}
   return d;
@@ -186,8 +204,8 @@ async function verify(aBytes,bBytes,action,mode,progress){
     return {status:issues.length?'FAIL':remaining||(!['add','replace','verify-numbered'].includes(action)&&unidentified)?'REVIEW':'PASS',pages:n,removed,added,remaining,unidentified,issues};
   }finally{close(a);close(b);}
 }
-export async function run(original,other,action,mode='all',progress=()=>{}){
-  if(original.byteLength>256*1024*1024||other?.byteLength>256*1024*1024)throw Error('Maximum 256 MiB per PDF.');
+export async function run(original,other,action,mode='all',progress=()=>{},editOnly=false){
+  if(inputSize(original)>256*1024*1024||(other&&inputSize(other)>256*1024*1024))throw Error('Maximum 256 MiB per PDF.');
   if(action.startsWith('verify'))return {report:await verify(original,other,action,mode,progress)};
   let d=open(original),out,changes=0;
   const notes=[],signaturePages=[],originalNumberBoxes=[],numberPositions=[];
@@ -216,11 +234,16 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
           const a=p.createAnnotation('Redact');a.setRect(l.box);close(a);safe++;
         }
         if(safe){p.applyRedactions(false,0,0,0);changes+=safe;}
-      }finally{close(p);if(i%4===3)trimCache();}
+      }finally{close(p);if(inputSize(original)>=32*1024*1024)clearCache();else if(i%4===3)trimCache();}
     }
+    progress('Releasing cached resources before saving',n,n);
+    clearCache();
     progress('Saving edited PDF',n,n);
-    if(changes){const buf=d.saveToBuffer('garbage=0');try{out=new Uint8Array(buf.asUint8Array());}finally{close(buf);}}else out=new Uint8Array(original);
-  }finally{close(d);trimCache();}
+    if(changes){
+      const buf=d.saveToBuffer('garbage=0');
+      try{close(d);d=null;clearCache();out=new Uint8Array(buf.asUint8Array());}finally{close(buf);}
+    }else out=await inputBytes(original);
+  }finally{close(d);clearCache();}
   if(action==='add'||action==='replace'){
     d=open(out);
     try{
@@ -253,6 +276,12 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
       out=await lib.save({useObjectStreams:false,addDefaultPage:false,updateFieldAppearances:false});
     }finally{close(d);}
   }
+  const editInfo={changes,notes,numberPositions,signaturePages};
+  if(editOnly)return {bytes:out,editInfo};
+  return finalize(original,out,action,mode,editInfo,progress);
+}
+export async function finalize(original,out,action,mode,editInfo,progress=()=>{}){
+  const {changes,notes,numberPositions,signaturePages}=editInfo;
   const report=await verify(original,out,action,action==='remove'?mode:'all',progress);
   if(action==='remove'&&report.removed!==changes){report.status='FAIL';report.issues.push('Removal count mismatch');}
   report.notes=notes;
