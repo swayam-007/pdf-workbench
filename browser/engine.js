@@ -48,8 +48,8 @@ async function imageInfo(p){
     return await Promise.all(images.map(async x=>({...x,digest:await x.digest})));
   }finally{close(st);}
 }
-function pixels(p){
-  const pm=p.toPixmap(ID,mupdf.ColorSpace.DeviceRGB,false,true);
+function pixels(p,matrix=ID){
+  const pm=p.toPixmap(matrix,mupdf.ColorSpace.DeviceRGB,false,true);
   try{return {w:pm.getWidth(),h:pm.getHeight(),stride:pm.getStride(),x:pm.getX(),y:pm.getY(),bytes:new Uint8Array(pm.getPixels())};}finally{close(pm);}
 }
 // Compare exact RGB bytes in 32-bit chunks where aligned, without lowering DPI.
@@ -76,15 +76,43 @@ function outside(a,b,mask){
   }
   return true;
 }
-function blank(p,r){
-  const a=pixels(p);
-  for(let y=Math.max(0,Math.floor(r[1]-a.y));y<Math.min(a.h,Math.ceil(r[3]-a.y));y++){
-    for(let x=Math.max(0,Math.floor(r[0]-a.x));x<Math.min(a.w,Math.ceil(r[2]-a.x));x++){
+function blankPixels(a,r,scale=1){
+  const x0=Math.floor(r[0]*scale-a.x),x1=Math.ceil(r[2]*scale-a.x);
+  const y0=Math.floor(r[1]*scale-a.y),y1=Math.ceil(r[3]*scale-a.y);
+  if(x0<0||y0<0||x1>a.w||y1>a.h||x0>=x1||y0>=y1)return false;
+  for(let y=y0;y<y1;y++){
+    for(let x=x0;x<x1;x++){
       let k=y*a.stride+x*3;
       if(a.bytes[k]!==255||a.bytes[k+1]!==255||a.bytes[k+2]!==255)return false;
     }
   }
   return true;
+}
+// Search the bottom 35 points only. Never resize a page or overwrite existing content.
+async function findFooter(p,s,m,w,oldBoxes){
+  const b=s.bounds,footer=[b[0],b[3]-35,b[2],b[3]];
+  const occupied=[...s.lines.map(l=>l.box),...m.link.map(x=>x[0]),...m.ann.map(x=>x[1]),...m.widgets.map(x=>x[3]),...(await imageInfo(p)).map(im=>im.box)];
+  const low=pixels(p);let high=null;
+  const right=b[2]-18-w,center=(b[0]+b[2]-w)/2,left=b[0]+18;
+  const trials=[[right,b[3]-15]];
+  // Reuse the original number's footer location where possible, including on differently sized pages.
+  for(const r of oldBoxes){
+    if(!inside(r,footer))continue;
+    trials.push([r[2]-w,r[3]-2.5],[r[0],r[3]-2.5]);
+  }
+  for(const x of [right,center,left])for(const dy of [15,19,12,22,8])trials.push([x,b[3]-dy]);
+  for(let x=b[2]-w-5;x>=b[0]+5;x-=5)for(const dy of [15,19,12,22,8])trials.push([x,b[3]-dy]);
+  const seen=new Set();
+  for(const [x,y] of trials){
+    const k=x.toFixed(2)+','+y.toFixed(2);if(seen.has(k))continue;seen.add(k);
+    const r=[x-2,y-12,x+w+2,y+4];
+    if(!inside(r,footer)||occupied.some(o=>overlap(o,r))||!blankPixels(low,r))continue;
+    // Recheck at 144 DPI so small drawing strokes are less likely to be missed.
+    high??=pixels(p,[2,0,0,2,0,0]);
+    if(!blankPixels(high,r,2))continue;
+    return {x,y,alternate:x!==right||y!==b[3]-15};
+  }
+  throw Error('No clear footer position; no output released.');
 }
 async function verify(aBytes,bBytes,action,mode,progress){
   const a=open(aBytes),b=open(bBytes),issues=[];let removed=0,added=0,unidentified=0,remaining=0;
@@ -128,14 +156,15 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
   if(original.byteLength>256*1024*1024||other?.byteLength>256*1024*1024)throw Error('Maximum 256 MiB per PDF.');
   if(action.startsWith('verify'))return {report:await verify(original,other,action,mode,progress)};
   let d=open(original),out,changes=0;
-  const notes=[],signaturePages=[];
+  const notes=[],signaturePages=[],originalNumberBoxes=[],numberPositions=[];
   const n=d.countPages();
   try{
     for(let i=0;i<n;i++){
       progress('Inspecting page '+(i+1)+' / '+n,i+1,n);
       const p=d.loadPage(i);
       try{
-        const s=snapshot(p),all=candidates(s,'all'),nums=candidates(s,mode);
+        const s=snapshot(p),all=candidates(s,'all'),nums=candidates(s,action==='replace'?'all':mode);
+        originalNumberBoxes[i]=all.map(l=>l.box);
         const m=metadata(p);
         if(m.widgets.some(w=>/signature|^sig$/i.test(String(w[0]))))signaturePages.push(i+1);
         if(action==='add'&&all.length)throw Error('Existing page numbers found. Choose Replace.');
@@ -170,8 +199,13 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
           const s=snapshot(p),m=metadata(p);
           if(candidates(s,'all').length)throw Error('Old number remains on page '+(i+1));
           const text='Page '+(i+1)+' of '+n,w=font.widthOfTextAtSize(text,9),b=s.bounds;
-          const x=b[2]-18-w,y=b[3]-15,r=[x-2,y-12,x+w+2,y+4];
-          if(!inside(r,b)||s.lines.some(l=>overlap(l.box,r))||[...m.link.map(x=>x[0]),...m.ann.map(x=>x[1]),...m.widgets.map(x=>x[3])].some(z=>overlap(z,r))||(await imageInfo(p)).some(im=>overlap(im.box,r))||!blank(p,r))throw Error('Footer is occupied on page '+(i+1)+'; no output released.');
+          let position;
+          try{position=await findFooter(p,s,m,w,originalNumberBoxes[i]||[]);}catch(e){
+            if(String(e.message).startsWith('No clear footer position'))throw Error('No clear footer position on page '+(i+1)+'; no output released.');
+            throw e;
+          }
+          const {x,y,alternate}=position;
+          numberPositions.push({page:i+1,x,y,alternate});
           const crop=lp.getCropBox(),rotation=((lp.getRotation().angle%360)+360)%360;
           let px,py;
           if(rotation===0){px=crop.x+x-b[0];py=crop.y+crop.height-(y-b[1]);}
@@ -182,12 +216,13 @@ export async function run(original,other,action,mode='all',progress=()=>{}){
           lp.drawText(text,{x:px,y:py,font,size:9,rotate:degrees(rotation),color:rgb(0,0,0)});
         }finally{close(p);}
       }
-      out=await lib.save({useObjectStreams:false,addDefaultPage:false});
+      out=await lib.save({useObjectStreams:false,addDefaultPage:false,updateFieldAppearances:false});
     }finally{close(d);}
   }
   const report=await verify(original,out,action,action==='remove'?mode:'all',progress);
   if(action==='remove'&&report.removed!==changes){report.status='FAIL';report.issues.push('Removal count mismatch');}
   report.notes=notes;
+  report.numberPositions=numberPositions;
   report.signaturePages=signaturePages;
   report.warnings=signaturePages.length?['Signature fields detected on page(s) '+signaturePages.join(', ')+'. Visible appearances and field properties are checked, but editing may invalidate cryptographic signatures. Retain the original signed PDF.']:[];
   if(notes.length&&report.status==='PASS')report.status='REVIEW';
